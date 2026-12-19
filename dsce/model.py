@@ -1,4 +1,4 @@
-"""Two-stage fixed dual spatial contrast encoder. Inputs are paired feature grids."""
+"""Two-stage adaptive dual spatial contrast encoder. Inputs are paired feature grids."""
 from pathlib import Path
 import math
 
@@ -7,30 +7,54 @@ from torch import nn
 from torch.nn import functional as F
 
 
-def half_contrast(x):
-    """Accumulate half the centered responses of overlapping three-cell windows."""
+def axis_contrast(x):
+    """Accumulate the centered responses of overlapping three-cell windows."""
     left, mid, right = x[..., :-2], x[..., 1:-1], x[..., 2:]
     mean = (left + mid + right) / 3.0
     return (
-        F.pad((left - mean) * 0.5, (0, 2))
-        + F.pad((mid - mean) * 0.5, (1, 1))
-        + F.pad((right - mean) * 0.5, (2, 0))
+        F.pad(left - mean, (0, 2))
+        + F.pad(mid - mean, (1, 1))
+        + F.pad(right - mean, (2, 0))
     )
 
 
-def axis(fused, difference):
-    f = half_contrast(fused)
-    g = half_contrast(difference)
-    return f + g, f - g
+def contrast(x):
+    """Apply the same six-window stencil to every channel, including at borders."""
+    return (axis_contrast(x) + axis_contrast(x.mT).mT) / 6.0
 
 
 def spatial(rgb, lidar):
-    """Inputs are scaled subregion logits. Return two contrast streams."""
+    """Compute F and G on the common grid of paired, scaled subregion logits."""
     fused = (rgb + lidar).sigmoid()
     difference = rgb.sigmoid() - lidar.sigmoid()
-    a, b = axis(fused, difference)
-    u, v = axis(fused.transpose(-1, -2), difference.transpose(-1, -2))
-    return torch.cat((a + u.transpose(-1, -2), b + v.transpose(-1, -2)), dim=1) / 6.0
+    return torch.cat((contrast(fused), contrast(difference)), dim=1)
+
+
+class AdaptiveProjection(nn.Module):
+    """Sum-constrained projection followed by independent quadrant normalization."""
+    def __init__(self):
+        super().__init__()
+        # One five-coefficient vector per subregion type, shared across quadrants.
+        self.theta = nn.Parameter(torch.zeros(5, 8))
+
+    def retention(self, f, g):
+        a, b = f.abs(), g.abs()
+        weights = self.theta[:, None, :].expand(5, 4, 8).reshape(5, 1, 32, 1, 1)
+        bias, wf, wg, wd, wc = weights.unbind()
+        z = (math.log(9.0) + bias
+             + wf * torch.log1p(32 * a) + wg * torch.log1p(32 * b)
+             + wd * (b - a) / (a + b + 1e-3)
+             + wc * (2 * f * g) / (f.square() + g.square() + 1e-5))
+        return z.sigmoid()
+
+    def project(self, x):
+        f, g = x.chunk(2, dim=1)
+        h = self.retention(f, g) * g
+        return torch.cat((f + h, f - h), dim=1) * 0.5
+
+    def forward(self, x):
+        # Each component gets four groups of eight channels, one per quadrant.
+        return F.group_norm(self.project(x), 8, eps=1e-5)
 
 
 class FeatureBlock(nn.Module):
@@ -52,7 +76,7 @@ class ContrastLayer(nn.Module):
         self.prob = nn.Conv2d(128, 8, 1, groups=2)
         self.value = nn.Conv2d(128, 64, 1, groups=2, bias=False)
         self.mix = nn.Sequential(
-            nn.GroupNorm(8, 64, affine=False),
+            AdaptiveProjection(),
             nn.Conv2d(64, 64, 3 if early else 1, padding=int(early), bias=False),
         )
         self.alpha = nn.Parameter(torch.full((1, 64, 1, 1), 0.5))
@@ -100,7 +124,15 @@ class DSCENet(nn.Module):
 
     @torch.inference_mode()
     def predict(self, rgb, lidar):
-        return self(rgb, lidar)[:, 6:].sigmoid()
+        return road_probability(self(rgb, lidar)[:, 6:])
+
+
+def road_probability(logits):
+    """Keep thresholding at 0.5 consistent with the sign of the raw logit."""
+    prob = logits.sigmoid()
+    half = prob.new_tensor(0.5)
+    return torch.where((logits < 0) & (prob >= half),
+                       torch.nextafter(half, prob.new_zeros(())), prob)
 
 
 def load_model(path, device="cpu"):

@@ -25,20 +25,35 @@ def load_visual(local_repo, weights, device):
     return net.requires_grad_(False).eval().to(device)
 
 
-@torch.inference_mode()
 def visual(rgb, encoder, device="cpu"):
+    """Return the normalized DINOv3 patch features for one RGB image."""
+    return visual_batch([rgb], encoder, device)[0]
+
+
+@torch.inference_mode()
+def visual_batch(images, encoder, device="cpu", *, bgr=False):
+    """Encode one batch of RGB images or OpenCV BGR arrays in input order."""
     import cv2
-    small = cv2.resize(rgb, (640, 360), interpolation=cv2.INTER_AREA)
-    padded = np.pad(small, ((24, 0), (0, 0), (0, 0)), mode="edge")
-    x = torch.as_tensor(padded, device=device).permute(2, 0, 1)[None].float() / 255
+
+    def resize(image):
+        small = cv2.resize(image, (640, 360), interpolation=cv2.INTER_AREA)
+        if bgr:
+            small = small[:, :, ::-1]
+        return np.pad(small, ((24, 0), (0, 0), (0, 0)), mode="edge")
+
+    padded = np.stack([resize(image) for image in images])
+    x = torch.as_tensor(padded, device=device).permute(0, 3, 1, 2).float() / 255
     x = (x - x.new_tensor([0.485, 0.456, 0.406])[None, :, None, None]) / x.new_tensor(
         [0.229, 0.224, 0.225])[None, :, None, None]
     kind = x.device.type
     with torch.autocast(device_type=kind, dtype=torch.bfloat16, enabled=kind == "cuda"):
         (patches,) = encoder.get_intermediate_layers(x, n=[11], reshape=True, norm=True)
-    if patches.shape != (1, 384, 24, 40):
+    if patches.shape != (len(padded), 384, 24, 40):
         raise ValueError("Unexpected visual token grid")
-    return patches[0].half().cpu().numpy()
+    features = patches.half().cpu().numpy()
+    if not np.isfinite(features).all():
+        raise ValueError("Nonfinite visual features")
+    return features
 
 
 def acp_logits(weights):
@@ -153,6 +168,10 @@ def geometry(points, calib, encoder):
 
 def labels(mask):
     """Pack 720 x 1280 native ORAD labels into aligned, normalized output cell masses."""
+    if mask.ndim == 3:
+        if not np.all(mask == mask[:, :, :1]):
+            raise ValueError("Expected identical channels in the ORAD road mask")
+        mask = mask[:, :, 0]
     if mask.shape != (720, 1280) or not np.isin(mask, [0, 128, 255]).all():
         raise ValueError("Expected a 720 x 1280 ORAD road mask with values 0, 128, 255")
 

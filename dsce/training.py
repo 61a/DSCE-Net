@@ -9,7 +9,12 @@ from torch.nn import functional as F
 from .data import features
 from .model import DSCENet
 
-STAGES = ((96, 16, 0.002), (80, 16, 0.0008))
+
+def stages_for(n):
+    """Batch-aligned update budgets for the two training phases."""
+    if n < 1:
+        raise ValueError("Empty source split")
+    return ((n, 16, 0.002), (math.ceil(14 * n / 16), 16, 0.0008))
 
 
 def schedule(seed, steps, batch, n):
@@ -45,11 +50,11 @@ def objective(model, rgb, lidar, y, w):
     return total + 0.25 * (regions.sum() / (2.0 * tw.sum().clamp_min(1.0)))
 
 
-def fit(r, l, y, w, ids, seed, device, stages=STAGES):
+def fit(r, l, y, w, ids, seed, device):
     torch.manual_seed(seed)
     model = DSCENet(match_training_rng=True).to(device=device, memory_format=torch.channels_last)
     model.train()
-    for stage, (steps, batch, lr) in enumerate(stages):
+    for stage, (steps, batch, lr) in enumerate(stages_for(len(ids))):
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01, foreach=True)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps, eta_min=lr * 0.1)
         plan = schedule(seed + stage, steps, batch, len(ids))

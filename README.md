@@ -1,16 +1,14 @@
-# DSCE-Net
+# DSCE-Net: Dual Spatial Contrast Encoding for Camera–LiDAR Off-Road Segmentation
 
-**Dual Spatial Contrast Encoding for Camera–LiDAR Off-Road Segmentation**
+[中文说明](README.zh-CN.md) · [Model](dsce/model.py) · [Checkpoints](checkpoints/manifest.json) · [Reproduction](REPRODUCING.md) · [Attribution](NOTICE.md)
 
-[中文说明](README.zh-CN.md) · [Network](dsce/model.py) · [Checkpoints](checkpoints) · [Reproduction](REPRODUCING.md) · [Attribution and use](NOTICE.md)
+When the camera and LiDAR responses change in opposite directions at a road shoulder, the fused response can be nearly as uniform as it is inside the road. **DSCE-Net** measures how both the fused response and the signed difference between streams vary across the same neighborhood. It uses these two contrasts to distinguish regions with similar fused contrast but different spatial patterns in each sensor.
 
-A road shoulder can be visible in LiDAR even when it is hard to distinguish in the image. If local changes in appearance and height point in opposite directions, their fused response can become nearly constant. DSCE-Net keeps both the spatial change in the fused response and the spatial change in the difference between the two sensor responses.
+This repository provides the **adaptive two-stage network**, training and inference code, an ORAD-3D feature adapter, **20 trained segmentation heads** and the aggregate counts behind the DSCE-Net rows of Tables 1, 2 and S2.
 
-This repository contains the fixed two-stage DSCE-Net, its training objective, inference and evaluation scripts, an ORAD-3D sensor adapter, and **12 trained PyTorch checkpoints**. The segmentation network has **163,808 trainable parameters**. That count excludes the two frozen feature extractors.
+## Quick start
 
-## Start with a trained checkpoint
-
-Use Python 3.10 or later in a fresh environment. Install a PyTorch build appropriate for your hardware. The commands below work with CPU inference and synthetic inputs, without downloading any dataset or sensor backbone.
+Use Python 3.10 and a PyTorch build appropriate for your hardware. The demo and tests run on CPU without downloading sensor backbones or datasets.
 
 ```bash
 git clone https://github.com/61a/DSCE-Net.git
@@ -22,61 +20,71 @@ python report.py
 python -m unittest discover -s tests -v
 ```
 
-The demo produces two 90 × 160 prediction grids on random features. This tests the forward pass. The table printed by `report.py` comes from archived evaluation counts. Neither command evaluates the synthetic inputs as a benchmark.
+- `verify.py` checks file digests, strict model loading, training orders and a synthetic forward pass for all 20 heads.
+- `infer.py --demo` runs the default full-source checkpoint on two synthetic feature pairs and returns a grid of size 90 × 160 per frame.
+- `report.py` recomputes the paper metrics from [archived counts](results/counts.csv). It does not run inference on the datasets.
 
-### Choose a checkpoint
+## Use the trained weights
 
-| Use | Checkpoints | Training subset |
-|---|---|---|
-| Inference on a new scene | [Default](checkpoints/full/seed-1701.pt) · [2718](checkpoints/full/seed-2718.pt) · [3141](checkpoints/full/seed-3141.pt) | All 1,663 source frames |
-| Held-out dates in fold 0 | [Three replicates](checkpoints/fold-0) | 1,075 frames |
-| Held-out dates in fold 1 | [Three replicates](checkpoints/fold-1) | 1,131 frames |
-| Held-out dates in fold 2 | [Three replicates](checkpoints/fold-2) | 1,120 frames |
+| Purpose | Weights | Training frames | Updates |
+|---|---|---:|---:|
+| Transfer or a new scene | [Full source](checkpoints/full) | 1,663 | 3,119 |
+| ORAD-3D held-out dates, fold 0 | [Fold 0](checkpoints/fold-0) | 1,075 | 2,016 |
+| ORAD-3D held-out dates, fold 1 | [Fold 1](checkpoints/fold-1) | 1,131 | 2,121 |
+| ORAD-3D held-out dates, fold 2 | [Fold 2](checkpoints/fold-2) | 1,120 | 2,100 |
 
-Each `.pt` file is a tensor state dictionary. The files are stored directly in Git. [The manifest](checkpoints/manifest.json) lists SHA-256 digests, initialization seeds and sample-order checksums. The default is one full-source replicate. Reported scores average independent runs.
+Each directory has one PyTorch state dictionary per seed. For a new scene, start with [1701](checkpoints/full/seed-1701.pt). The other full-source runs are [2718](checkpoints/full/seed-2718.pt), [3141](checkpoints/full/seed-3141.pt), [5772](checkpoints/full/seed-5772.pt) and [8119](checkpoints/full/seed-8119.pt). Reported means average **scores** across runs. No ensemble is required.
 
-### Run on paired observations
+The head takes aligned DINOv3 ViT-S/16 features `r` of shape `[N,384,24,40]` and LiDAR features `l` of shape `[N,16,24,40]`. The two frozen feature extractors are external dependencies. See [Prepare ORAD-3D](REPRODUCING.md#prepare-orad-3d) for their sources and hashes.
 
 ```bash
 python infer.py --input data/scene.npz --output outputs/scene.npz
 ```
 
-The input archive holds aligned camera features `r` of shape `[N,384,24,40]` and LiDAR features `l` of shape `[N,16,24,40]`. Predictions contain `probability`, `mask` and source row `index`. See [input preparation](REPRODUCING.md#prepare-orad-3d) to start with images, point clouds and calibration. Raw observations require separately obtained DINOv3 and AME-2 models.
+The output contains `probability`, a Boolean road `mask` and the input row `index`. For a labeled ORAD-3D cache, use the matching held-out fold rather than evaluating the full-source weights on their training data.
 
 ```python
+import numpy as np
 import torch
 from dsce import load_model
 
 model = load_model("checkpoints/full/seed-1701.pt")
-rgb = torch.zeros(1, 384, 24, 40)
-lidar = torch.zeros(1, 16, 24, 40)
-probability = model.predict(rgb, lidar)
-assert probability.shape == (1, 90, 160)
+with np.load("data/scene.npz", allow_pickle=False) as data:
+    rgb = torch.from_numpy(data["r"][:1]).float()
+    lidar = torch.from_numpy(data["l"][:1]).float()
+probability = model.predict(rgb, lidar)  # [1, 90, 160]
 ```
 
-## How the encoder works
+## Adaptive paired projection
 
-Each sensor projects its features into corresponding road subregions. For the scaled branch logits $r$ and $l$, define $p=\\sigma(r+l)$ and $d=\\sigma(r)-\\sigma(l)$. Let $C$ center every overlapping horizontal and vertical three-cell window, accumulate each contribution at its original position and divide by six. The two spatial codes are
+For paired subregion logits $r$ and $\ell$, the same window operator $\mathcal C$ measures spatial variation in the fused road response and in the signed discrepancy between streams:
 
 $$
-z_R=\\tfrac12[C(p)+C(d)],\\qquad z_L=\\tfrac12[C(p)-C(d)].
+F=\mathcal C\,\sigma(r+\ell),\qquad G=\mathcal C\,[\sigma(r)-\sigma(\ell)].
 $$
 
-Their sum recovers the fused contrast. Their difference retains the signed change in the relative sensor responses. The first layer mixes neighboring codes with a 3 × 3 convolution. The second uses the first layer's output in both branches and mixes channels with a 1 × 1 convolution. A subpixel decoder predicts road logits. The paired responses are learned features, without a guarantee that a particular response identifies a causal sensor contribution.
+The encoder learns a retention coefficient $\rho$ from the magnitudes, relative strength and signed agreement of these contrasts. The pair entering group normalization is
 
-## Reference results
+$$
+A_R=\tfrac12(F+\rho G),\qquad A_L=\tfrac12(F-\rho G).
+$$
 
-All values are percentages. The [protocol](REPRODUCING.md#evaluation) specifies the foreground classes and aggregation for each setting.
+The sum preserves $F$ and the difference retains $\rho G$. Projecting before normalization makes the relative normalization scales sensitive to the spatial alignment of $F$ and $\rho G$. Each stage learns five coefficients for each of eight subregion types, shared across quadrants. The two stages add 80 trainable parameters to the fixed projection.
 
-| Setting | Frames | Road or proxy IoU | mIoU | Boundary IoU |
-|---|---:|---:|---:|---:|
-| ORAD-3D, cross-date | 1,663 | 88.530 | 91.555 | 28.300 |
-| Finnish Winter, test routes | 800 | 88.208 | 90.562 | 27.895 |
-| Finnish Winter, validation routes | 200 | 86.820 | 89.454 | 26.969 |
-| KITTI, eight-trajectory subset | 32 | 86.123 | 90.890 | 30.624 |
-| GOOSE, proxy foreground | 955 | 80.277 | 87.678 | 24.070 |
-| RELLIS-3D, proxy foreground | 1,672 | 32.187 | 50.123 | 8.609 |
+The segmentation head has **163,888 trainable parameters**. With the frozen image and elevation encoders, the full network has **21,800,435 parameters** and uses **59.058 GFLOPs** per frame under the counting convention in Supplement B.2.
 
-KITTI results cover a research subset of labeled training imagery. The winter, GOOSE and RELLIS-3D settings were examined during development and support retrospective analysis. Different foreground definitions limit comparisons across rows.
+## Results reported in the paper
 
-For attribution, name **DSCE-Net**, link this repository and record the commit SHA and checkpoint filename. See [NOTICE.md](NOTICE.md) for external dependencies and scope.
+All metrics are percentages. Table 1 uses seeds 1701, 2718 and 3141. Tables 2 and S2 also include 5772 and 8119. Each row uses the final checkpoint after the two training phases.
+
+| Table | Evaluation setting | Seeds | Road IoU | mIoU | Boundary IoU |
+|---|---|---:|---:|---:|---:|
+| 1 | ORAD-3D cross-day | 3 | 88.276 | 91.319 | 28.895 |
+| 1 | Finnish Winter | 3 | 84.291 | 87.186 | 25.734 |
+| 2 | ORAD-3D cross-day | 5 | 88.363 | 91.386 | 29.157 |
+| 2 | Finnish Winter | 5 | 83.245 | 86.214 | 24.932 |
+| S2 | A2D2 | 5 | 86.314 | 89.238 | 32.930 |
+| S2 | KITTI Road | 5 | 70.025 | 80.373 | 18.878 |
+| S2 | KITTI semantic subset | 5 | 84.749 | 89.938 | 32.935 |
+
+ORAD-3D scores weight the 12 held-out dates equally. Finnish Winter scores weight the test and validation splits equally after pooling counts within each split. The other transfer rows pool counts across frames per seed. KITTI Road uses the labeled training images. See [evaluation details](REPRODUCING.md#evaluation) for foreground definitions and the scope of the transfer comparisons.

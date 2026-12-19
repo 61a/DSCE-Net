@@ -1,4 +1,4 @@
-"""Data-free regression checks for the fixed DSCE operator and evaluation."""
+"""Data-free regression checks for the adaptive DSCE operator and evaluation."""
 import unittest
 
 import numpy as np
@@ -7,9 +7,9 @@ import torch
 from dsce import DSCENet
 from dsce.data import indices
 from dsce.metrics import counts, scores
-from dsce.model import half_contrast, spatial
+from dsce.model import AdaptiveProjection, axis_contrast, contrast, road_probability, spatial
 from dsce.sensors import labels, q25_grid
-from dsce.training import objective, subregions
+from dsce.training import objective, stages_for, subregions
 from report import report
 
 
@@ -20,23 +20,51 @@ class TestDSCE(unittest.TestCase):
 
     def test_projection(self):
         r, l = torch.randn(2, 1, 4, 8, 6, 7, dtype=torch.float64)
-        a, b = spatial(r, l).chunk(2, dim=1)
-        c, d = spatial(l, r).chunk(2, dim=1)
-        torch.testing.assert_close(a, d)
-        torch.testing.assert_close(b, c)
-        p = (r + l).sigmoid()
-        target = (half_contrast(p) + half_contrast(p.mT).mT) / 3
-        torch.testing.assert_close(a + b, target)
-        torch.testing.assert_close(spatial(r, -r).sum(dim=1), torch.zeros_like(a[:, 0]))
-        self.assertGreater(float(spatial(r, -r).abs().max()), 0.01)
+        pair = AdaptiveProjection().double()
+        x = spatial(r, l).flatten(1, 2)
+        f, g = x.chunk(2, dim=1)
+        torch.testing.assert_close(f, contrast((r+l).sigmoid()).flatten(1, 2))
+        torch.testing.assert_close(g, contrast(r.sigmoid()-l.sigmoid()).flatten(1, 2))
+        a, b = pair.project(x).chunk(2, dim=1)
+        torch.testing.assert_close(a+b, f)
+        torch.testing.assert_close(a-b, 0.9*g)
+        # Opposing logits produce constant P but can have spatially varying D.
+        a, b = pair.project(spatial(r, -r).flatten(1, 2)).chunk(2, dim=1)
+        torch.testing.assert_close(a+b, torch.zeros_like(a))
+        self.assertGreater(float((a-b).detach().abs().max()), 0.01)
+
+    def test_learned_projection(self):
+        pair = AdaptiveProjection().double()
+        with torch.no_grad():
+            pair.theta.normal_()
+        f, g = torch.randn(2, 2, 32, 6, 7, dtype=torch.float64)
+        x = torch.cat((f, g), dim=1)
+        features = torch.stack([
+            torch.ones_like(f), torch.log1p(32*f.abs()), torch.log1p(32*g.abs()),
+            (g.abs()-f.abs()) / (g.abs()+f.abs()+1e-3),
+            2*f*g / (f.square()+g.square()+1e-5),
+        ])
+        weights = pair.theta.repeat(1, 4)[:, None, :, None, None]
+        h = g * torch.sigmoid(np.log(9.0) + (features*weights).sum(0))
+        expected = torch.cat((f+h, f-h), dim=1) / 2
+        torch.testing.assert_close(pair.project(x), expected)
+        torch.testing.assert_close(pair(x), torch.nn.functional.group_norm(expected, 8))
+
+    def test_threshold(self):
+        logits = torch.tensor([-1e-9, 0., 1e-9])
+        self.assertTrue(torch.equal(road_probability(logits) >= .5, logits >= 0))
+
+    def test_schedule(self):
+        for n, updates in ((1075, 2016), (1131, 2121), (1120, 2100), (1663, 3119)):
+            self.assertEqual(sum(s for s, _, _ in stages_for(n)), updates)
 
     def test_overlapping_windows(self):
         x = torch.randn(3, 8)
         expected = torch.zeros_like(x)
         for start in range(x.shape[-1] - 2):
             v = x[:, start:start + 3]
-            expected[:, start:start + 3] += 0.5 * (v - v.mean(-1, keepdim=True))
-        torch.testing.assert_close(half_contrast(x), expected)
+            expected[:, start:start + 3] += (v - v.mean(-1, keepdim=True))
+        torch.testing.assert_close(axis_contrast(x), expected)
 
     def test_gradients(self):
         net = DSCENet()
@@ -78,10 +106,14 @@ class TestDSCE(unittest.TestCase):
         np.testing.assert_allclose(scores(row), [100, 100, 100])
 
     def test_reference_counts(self):
-        results = report()
-        self.assertEqual(len(results), 6)
-        np.testing.assert_allclose(results["ORAD-3D"], [88.530, 91.555, 28.300], atol=0.0005)
-        np.testing.assert_allclose(results["RELLIS-3D"], [32.187, 50.123, 8.609], atol=0.0005)
+        tables = [
+            (report(3), [[88.276, 91.319, 28.895], [84.291, 87.186, 25.734]]),
+            (report(), [[88.363, 91.386, 29.157], [83.245, 86.214, 24.932],
+                        [86.314, 89.238, 32.930], [70.025, 80.373, 18.878],
+                        [84.749, 89.938, 32.935]]),
+        ]
+        for rows, expected in tables:
+            np.testing.assert_allclose(list(rows.values()), expected, atol=0.0005, rtol=0)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ When reporting results, identify the method as **DSCE-Net, Dual Spatial Contrast
 - The frozen visual branch uses [DINOv3](https://github.com/facebookresearch/dinov3), ViT-S/16 pretrained on LVD-1689M. Obtain the code and checkpoint from the provider under its terms.
 - The four projected bird's-eye-view channels use the frozen scan model from [AME-2](https://github.com/leggedrobotics/ame2_minimal/tree/2f68676cc5388cc97c128036936d9a3d7c399d19). The adapter in this repository uses its deployed filter ordering, an ORAD-aligned height grid and a per-cell lower quartile.
 - PyTorch, NumPy and optional OpenCV are installed separately. Their respective licenses apply.
-- ORAD-3D, Finnish Winter, KITTI, GOOSE and RELLIS-3D belong to their respective providers. Obtain data and permissions from the original sources. The repository provides aggregate evaluation counts without images, point clouds, labels, coordinates or sample identifiers.
+- ORAD-3D, Finnish Winter, A2D2 and KITTI belong to their respective providers. Obtain data and permissions from the original sources. The repository provides aggregate evaluation counts without images, point clouds, labels, coordinates or sample identifiers.
 
 External pretrained weights, backbone source trees and datasets are excluded. The included model was evaluated for research on the settings documented in [REPRODUCING.md](REPRODUCING.md). Its outputs have not been validated for safety-critical vehicle control.
 
